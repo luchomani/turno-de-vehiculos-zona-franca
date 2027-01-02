@@ -4,6 +4,10 @@ Sistema de Gestión de Turnos y Control de Accesos
 Zona Franca Santander — Cúcuta
 =================================================
 Portales: Conductor | Vigilante | Operador
+
+Actualizado:
+- Control de geolocalización en Portal Conductor (radio configurable)
+- Optimizaciones agresivas de memoria (límites, fragments, GC)
 """
 import os
 import json
@@ -12,6 +16,7 @@ import copy
 import uuid
 import re
 import gc
+import math
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import pandas as pd
@@ -28,12 +33,18 @@ try:
 except ImportError:
     HAS_QR = False
 
+try:
+    from streamlit_js_eval import get_geolocation
+    HAS_GEO = True
+except ImportError:
+    HAS_GEO = False
+
 # ==========================================================================
 # CONFIGURACIÓN DE PÁGINA
 # ==========================================================================
 st.set_page_config(
     page_title="Turnos y Accesos | Zona Franca Santander",
-    page_icon="LOGO SANTANDER.png", 
+    page_icon="LOGO SANTANDER.png",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -97,6 +108,16 @@ st.markdown("""
     div[data-testid="stMetricValue"] { color: var(--zfc-green-dark) !important; font-weight: 700; }
     div[data-testid="stMetricLabel"] { color: var(--zfc-olive) !important; font-weight: 600; }
     div[data-testid="stAlert"] { border-radius: 8px; }
+    .geo-box {
+        background: linear-gradient(135deg, #E6F0EB 0%, #D1E7DD 100%);
+        border: 1px solid #B8D4C5;
+        border-left: 6px solid #1B4D3E;
+        padding: 28px 24px;
+        border-radius: 12px;
+        margin: 18px 0 28px 0;
+        text-align: center;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -107,7 +128,7 @@ DATA_FILE = "turnos_zfc.json"
 CONFIG_FILE = "config_zfc.json"
 
 DEFAULT_CONFIG = {
-    "config_version": 2, 
+    "config_version": 3,
     "usuario_admin": "ZONAFRANCA123-",
     "contrasena_admin": "ZONAFRANCA123-",
     "usuario_vigilante": "VIGILANTE123-",
@@ -122,6 +143,11 @@ DEFAULT_CONFIG = {
         "LOGISTICA COEX SAS", "M.B. INDUSTRIAS Y SERVICIOS SAS", "MANUFEX GROUP S.A.S.",
         "SETRACOMEX S.A.S.", "TRENDS LOVERS S.A.S.", "VEHIMAQ ZONA FRANCA SAS"
     ],
+    # === NUEVO: Configuración de geolocalización ===
+    "geo_activo": True,
+    "geo_lat": 7.9220,
+    "geo_lon": -72.4964,
+    "geo_radio_metros": 700,
 }
 
 def ahora_str():
@@ -136,25 +162,25 @@ def obtener_inicio_periodo(dt=None):
     
     wd = dt.weekday()
     
-    if wd == 0: # Lunes
+    if wd == 0:  # Lunes
         if dt.hour >= 18:
             return dt.replace(hour=18, minute=0, second=0, microsecond=0)
         else:
             return (dt - timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
             
-    elif wd in [1, 2, 3, 4]: # Martes a Viernes
+    elif wd in [1, 2, 3, 4]:  # Martes a Viernes
         if dt.hour >= 18:
             return dt.replace(hour=18, minute=0, second=0, microsecond=0)
         else:
             return (dt - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
             
-    elif wd == 5: # Sábado
+    elif wd == 5:  # Sábado
         if dt.hour >= 12:
             return dt.replace(hour=12, minute=0, second=0, microsecond=0)
         else:
             return (dt - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
             
-    elif wd == 6: # Domingo
+    elif wd == 6:  # Domingo
         return (dt - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
 
 def obtener_letra_periodo(inicio_periodo):
@@ -198,8 +224,7 @@ def _migrar_campos(item):
     for k, v in defaults.items():
         item.setdefault(k, v)
 
-# --- CONEXIÓN A BASE DE DATOS (NEON BLINDADO) ---
-# Contraseña mantenida tal como lo solicitaste
+# --- CONEXIÓN A BASE DE DATOS (NEON) ---
 DATABASE_URL = st.secrets.get("DATABASE_URL", "postgresql://neondb_owner:npg_heCBkPc0r5Qx@ep-weathered-art-b74v5gzj-pooler.c-13.us-east-1.aws.neon.tech/neondb?sslmode=require&keepalives=1&keepalives_idle=30&connect_timeout=30")
 
 def obtener_conexion_segura(max_intentos=3):
@@ -211,25 +236,27 @@ def obtener_conexion_segura(max_intentos=3):
             if intento == max_intentos - 1:
                 st.error(f"Error crítico de conexión después de {max_intentos} intentos: {e}")
                 return None
-            time.sleep(3)
+            time.sleep(2)
     return None
 
-@st.cache_data(ttl=30)
-def cargar_datos():
+@st.cache_data(ttl=45, show_spinner=False)  # Aumentado a 45s para reducir carga
+def cargar_datos(limit=180):  # Límite reducido de 300 → 180 (ahorro de memoria)
+    """Carga solo los registros más recientes. Límite bajo para proteger RAM."""
     if DATABASE_URL:
         conn = obtener_conexion_segura()
-        if not conn: return []
+        if not conn:
+            return []
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
-            # Solo cargamos los últimos 300 para mantener la RAM baja en la vista diaria
-            cursor.execute("SELECT * FROM turnos ORDER BY fecha_hora DESC LIMIT 300") 
+            cursor.execute("SELECT * FROM turnos ORDER BY fecha_hora DESC LIMIT %s", (limit,))
             datos = cursor.fetchall()
-            if not datos: return []
-                
+            if not datos:
+                return []
             for item in datos:
                 item["mostrar_en_pantalla"] = bool(item.get("mostrar_en_pantalla", False))
                 for k, v in item.items():
-                    if v is None: item[k] = ""
+                    if v is None:
+                        item[k] = ""
                 _migrar_campos(item)
             return datos
         except Exception as e:
@@ -243,23 +270,27 @@ def cargar_datos():
             try:
                 with open(DATA_FILE, "r", encoding="utf-8") as f:
                     datos = json.load(f)
-                    for item in datos: _migrar_campos(item)
-                    return datos
-            except Exception: return []
+                    for item in datos:
+                        _migrar_campos(item)
+                    return datos[-limit:] if len(datos) > limit else datos
+            except Exception:
+                return []
         return []
 
 def cargar_todo_para_excel():
-    """Carga TODOS los registros de la base de datos sin límite para exportar a Excel."""
+    """Carga TODOS los registros solo cuando se necesita exportar."""
     if DATABASE_URL:
         conn = obtener_conexion_segura()
-        if not conn: return []
+        if not conn:
+            return []
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute("SELECT * FROM turnos ORDER BY fecha_hora DESC")
             datos = cursor.fetchall()
             for item in datos:
                 for k, v in item.items():
-                    if v is None: item[k] = ""
+                    if v is None:
+                        item[k] = ""
             return datos
         except Exception as e:
             st.error(f"Error al exportar: {e}")
@@ -272,23 +303,24 @@ def cargar_todo_para_excel():
 def guardar_datos(datos):
     if DATABASE_URL:
         conn = obtener_conexion_segura()
-        if not conn: return False
+        if not conn:
+            return False
         try:
             cursor = conn.cursor()
             if datos:
                 values = [(
-                    t.get("uid"), t.get("id_turno"), t.get("placa"), t.get("nombre"), 
-                    t.get("cedula"), t.get("telefono"), t.get("bodega"), t.get("tipo_movimiento"), 
-                    t.get("estado"), t.get("fecha_hora"), t.get("mensaje_admin"), 
-                    bool(t.get("mostrar_en_pantalla", False)), t.get("fecha_autorizacion"), 
+                    t.get("uid"), t.get("id_turno"), t.get("placa"), t.get("nombre"),
+                    t.get("cedula"), t.get("telefono"), t.get("bodega"), t.get("tipo_movimiento"),
+                    t.get("estado"), t.get("fecha_hora"), t.get("mensaje_admin"),
+                    bool(t.get("mostrar_en_pantalla", False)), t.get("fecha_autorizacion"),
                     t.get("fecha_ingreso_zf"), t.get("fecha_salida_zf"), t.get("observaciones_conductor")
                 ) for t in datos]
                 
                 execute_values(cursor, """
                     INSERT INTO turnos (
-                        uid, id_turno, placa, nombre, cedula, telefono, bodega, 
-                        tipo_movimiento, estado, fecha_hora, mensaje_admin, 
-                        mostrar_en_pantalla, fecha_autorizacion, fecha_ingreso_zf, 
+                        uid, id_turno, placa, nombre, cedula, telefono, bodega,
+                        tipo_movimiento, estado, fecha_hora, mensaje_admin,
+                        mostrar_en_pantalla, fecha_autorizacion, fecha_ingreso_zf,
                         fecha_salida_zf, observaciones_conductor
                     ) VALUES %s
                     ON CONFLICT (uid) DO UPDATE SET
@@ -301,7 +333,7 @@ def guardar_datos(datos):
                 """, values)
                 
             conn.commit()
-            cargar_datos.clear() 
+            cargar_datos.clear()
             gc.collect()
             return True
         except Exception as e:
@@ -320,12 +352,14 @@ def guardar_datos(datos):
 def eliminar_turno_db(uid):
     if DATABASE_URL:
         conn = obtener_conexion_segura()
-        if not conn: return False
+        if not conn:
+            return False
         try:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM turnos WHERE uid = %s", (uid,))
             conn.commit()
             cargar_datos.clear()
+            gc.collect()
             return True
         except Exception as e:
             st.error(f"Error al eliminar turno: {e}")
@@ -338,12 +372,14 @@ def eliminar_turno_db(uid):
 def vaciar_tabla_db():
     if DATABASE_URL:
         conn = obtener_conexion_segura()
-        if not conn: return False
+        if not conn:
+            return False
         try:
             cursor = conn.cursor()
             cursor.execute("TRUNCATE TABLE turnos")
             conn.commit()
             cargar_datos.clear()
+            gc.collect()
             return True
         except Exception as e:
             st.error(f"Error al limpiar historial: {e}")
@@ -359,7 +395,8 @@ def cargar_config():
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
                 return {**DEFAULT_CONFIG, **cfg}
-        except Exception: pass
+        except Exception:
+            pass
     return DEFAULT_CONFIG.copy()
 
 def guardar_config(cfg):
@@ -370,16 +407,21 @@ def guardar_config(cfg):
 # HELPERS Y EXPORTACIÓN A EXCEL
 # ==========================================================================
 def fecha_legible(s):
-    if not s: return "—"
-    try: return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y %H:%M:%S")
-    except Exception: return s
+    if not s:
+        return "—"
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y %H:%M:%S")
+    except Exception:
+        return s
 
 def parse_fecha(s):
-    if not s: return None
+    if not s:
+        return None
     try:
         colombia_tz = timezone(timedelta(hours=-5))
         return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=colombia_tz)
-    except Exception: return None
+    except Exception:
+        return None
 
 def badge_html(estado_raw):
     e = (estado_raw or "").upper()
@@ -396,8 +438,18 @@ def badge_html(estado_raw):
 def buscar_turno(turnos, uid):
     return next((t for t in turnos if t.get("uid") == uid), None)
 
+def calcular_distancia_metros(lat1, lon1, lat2, lon2):
+    """Fórmula de Haversine – distancia real en metros (muy ligera)."""
+    R = 6371000
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
 def generar_qr_png(url: str):
-    if not HAS_QR or not url: return None
+    if not HAS_QR or not url:
+        return None
     try:
         qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_H, box_size=15, border=4)
         qr.add_data(url)
@@ -406,7 +458,8 @@ def generar_qr_png(url: str):
         buf = BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
-    except Exception: return None
+    except Exception:
+        return None
 
 def generar_excel(df):
     buffer = BytesIO()
@@ -415,7 +468,12 @@ def generar_excel(df):
         ws = writer.sheets['Reporte']
         header_fill = PatternFill(start_color="1B4D3E", end_color="1B4D3E", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True)
-        thin_border = Border(left=Side(style="thin", color="D9D9D9"), right=Side(style="thin", color="D9D9D9"), top=Side(style="thin", color="D9D9D9"), bottom=Side(style="thin", color="D9D9D9"))
+        thin_border = Border(
+            left=Side(style="thin", color="D9D9D9"),
+            right=Side(style="thin", color="D9D9D9"),
+            top=Side(style="thin", color="D9D9D9"),
+            bottom=Side(style="thin", color="D9D9D9")
+        )
         
         for col_idx in range(1, len(df.columns) + 1):
             cell = ws.cell(row=1, column=col_idx)
@@ -468,6 +526,14 @@ if "auth_vigilante" not in st.session_state:
     st.session_state.auth_vigilante = False
 if "mi_turno_id" not in st.session_state:
     st.session_state.mi_turno_id = None
+if "ubicacion_validada" not in st.session_state:
+    st.session_state.ubicacion_validada = False
+if "distancia_actual" not in st.session_state:
+    st.session_state.distancia_actual = None
+if "geo_ultimo_mensaje" not in st.session_state:
+    st.session_state.geo_ultimo_mensaje = None
+if "geo_ultimo_tipo" not in st.session_state:
+    st.session_state.geo_ultimo_tipo = None
 
 try:
     qp = st.query_params
@@ -479,12 +545,14 @@ try:
         try:
             if ahora_ts - float(qp["op_ts"]) < 7200:
                 st.session_state.auth_operador = True
-        except ValueError: pass
+        except ValueError:
+            pass
     if not st.session_state.auth_vigilante and "vig_ts" in qp:
         try:
             if ahora_ts - float(qp["vig_ts"]) < 7200:
                 st.session_state.auth_vigilante = True
-        except ValueError: pass
+        except ValueError:
+            pass
 except Exception:
     qp = {}
     modo_qp = ""
@@ -498,24 +566,113 @@ if modo_qp == "conductor":
     render_header_institucional()
     st.markdown("<h3 style='text-align:center;'>Portal del Conductor</h3>", unsafe_allow_html=True)
 
+    # ========== CONTROL DE GEOLOCALIZACIÓN ==========
+    geo_activo = CONFIG.get("geo_activo", True)
+    geo_lat = float(CONFIG.get("geo_lat", 7.9220))
+    geo_lon = float(CONFIG.get("geo_lon", -72.4964))
+    radio_metros = int(CONFIG.get("geo_radio_metros", 700))
+
+    if geo_activo and not st.session_state.ubicacion_validada:
+        st.markdown("""
+        <div style="background:#FFFFFF; border:1px solid #C9D1CC; border-top:5px solid #1B4D3E; 
+                    border-radius:12px; padding:28px 24px 22px 24px; margin:18px 0 18px 0; text-align:center;
+                    box-shadow:0 4px 12px rgba(0,0,0,0.04);">
+            <h3 style="color:#0F3A24; margin:0 0 12px 0; font-size:22px; font-weight:700;">
+                Verificación de ubicación
+            </h3>
+            <p style="color:#2C3E50; font-size:16px; margin:0 0 6px 0; line-height:1.55;">
+                Para obtener tu turno debes encontrarte cerca de la <b>Zona Franca de Cúcuta</b>.
+            </p>
+            <p style="color:#6B7280; font-size:14px; margin:0;">
+                Presiona el botón y permite el acceso a la ubicación cuando el navegador lo solicite.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        col1, col2, col3 = st.columns([0.6, 2.8, 0.6])
+        with col2:
+            if not HAS_GEO:
+                st.error("La librería de geolocalización no está instalada. Contacta al administrador.")
+                st.stop()
+
+            # Bandera: el usuario ya pidió la ubicación
+            if "geo_solicitado" not in st.session_state:
+                st.session_state.geo_solicitado = False
+
+            # Botón grande corporativo
+            if st.button("Permitir ubicación", use_container_width=True, key="btn_geo_permitir"):
+                st.session_state.geo_solicitado = True
+                st.session_state.geo_ultimo_mensaje = None
+                st.rerun()
+
+            # Solo pedimos la ubicación DESPUÉS de que el usuario presionó el botón
+            if st.session_state.geo_solicitado:
+                location = get_geolocation(component_key="geo_conductor_v1")
+
+                if location and isinstance(location, dict):
+                    if "error" in location:
+                        error_code = location["error"].get("code", 0)
+                        if error_code == 1:
+                            st.error("Permiso de ubicación denegado. Activa el GPS en tu dispositivo y vuelve a intentarlo.")
+                        else:
+                            st.warning(f"No se pudo obtener la ubicación: {location['error'].get('message', 'Error desconocido')}")
+                        st.session_state.geo_solicitado = False  # permite reintentar
+                    elif "coords" in location:
+                        lat = float(location["coords"]["latitude"])
+                        lon = float(location["coords"]["longitude"])
+                        distancia = calcular_distancia_metros(lat, lon, geo_lat, geo_lon)
+                        st.session_state.distancia_actual = distancia
+
+                        if distancia <= radio_metros:
+                            st.session_state.ubicacion_validada = True
+                            st.session_state.geo_solicitado = False
+                            st.success(f"Ubicación validada correctamente. Estás a **{int(distancia)} metros** de la Zona Franca.")
+                            time.sleep(1.0)
+                            st.rerun()
+                        else:
+                            st.error(f"""
+**Estás demasiado lejos de la Zona Franca.**
+
+Distancia aproximada: **{int(distancia)} metros**  
+Radio permitido: **{radio_metros} metros**
+
+Acércate a la entrada principal de la Zona Franca e intenta de nuevo.
+
+(Para pruebas puedes aumentar el radio en el panel del Operador → Configuración).
+""")
+                            st.info("Activa el GPS de tu celular y concede el permiso de ubicación cuando el navegador lo solicite.")
+                            st.session_state.geo_solicitado = False  # permite reintentar
+                    else:
+                        st.warning("No se recibieron coordenadas válidas. Intenta de nuevo.")
+                        st.session_state.geo_solicitado = False
+                else:
+                    st.info("Esperando permiso de ubicación del navegador... Si no aparece el aviso, revisa que el GPS esté activado y que el navegador tenga permiso.")
+
+        st.stop()
+
+    # Si llegó aquí → ubicación OK (o geo desactivado)
+    if geo_activo and st.session_state.ubicacion_validada:
+        st.success(f"Ubicación verificada · {int(st.session_state.distancia_actual or 0)} m de la Zona Franca")
+
     st.markdown("""
     <div style="background: linear-gradient(135deg, #E6F0EB 0%, #D1E7DD 100%); border: 1px solid #B8D4C5; border-left: 5px solid #1B4D3E; padding: 16px 20px; border-radius: 8px; margin: 15px 0 25px 0; color: #0F3A24; box-shadow: 0 4px 6px rgba(0,0,0,0.04); font-size: 15px; font-weight: 600; text-align: center;">
-        ¡Bienvenido a la Zona Franca de Cúcuta! Si vienes de algún Puerto o de otra Zona Franca, te invitamos a que te enturnes.
+        Bienvenido a la Zona Franca de Cúcuta. Si vienes de algún Puerto o de otra Zona Franca, te invitamos a que te enturnes.
     </div>
     """, unsafe_allow_html=True)
 
     left, center, right = st.columns([1, 2, 1])
     with center:
-        turnos = cargar_datos()
+        turnos = cargar_datos(limit=120)  # Límite aún más bajo en Conductor
         mi_turno = buscar_turno(turnos, st.session_state.mi_turno_id) if st.session_state.mi_turno_id else None
 
         if mi_turno and "FINALIZADO" not in (mi_turno.get("estado") or "").upper():
 
-            @st.fragment(run_every=10) # Cambiado a 10 para ahorrar RAM
+            @st.fragment(run_every=18)  # Aumentado de 10 → 18 segundos (ahorro de memoria)
             def tiquet_vivo():
-                tv = cargar_datos()
+                tv = cargar_datos(limit=80)
                 actual = buscar_turno(tv, st.session_state.mi_turno_id)
-                if not actual: return
+                if not actual:
+                    return
 
                 st.markdown(f"""
                 <div class="ticket-card">
@@ -543,14 +700,17 @@ if modo_qp == "conductor":
             st.markdown("<br>", unsafe_allow_html=True)
             col_a, col_b = st.columns(2)
             with col_a:
-                if st.button("Actualizar Estado Manualmente", use_container_width=True): st.rerun()
+                if st.button("Actualizar Estado Manualmente", use_container_width=True):
+                    st.rerun()
             with col_b:
                 if st.button("Registrar otro vehículo", use_container_width=True):
                     st.session_state.mi_turno_id = None
+                    st.session_state.ubicacion_validada = False  # Fuerza nueva validación
                     try:
                         st.query_params.clear()
                         st.query_params["modo"] = "conductor"
-                    except Exception: pass
+                    except Exception:
+                        pass
                     st.rerun()
 
         else:
@@ -569,27 +729,37 @@ if modo_qp == "conductor":
 
                 if submitted:
                     errores = []
-                    if not placa: errores.append("La placa es obligatoria.")
-                    if not nombre: errores.append("El nombre es obligatorio.")
-                    if not cedula: errores.append("La cédula es obligatoria.")
-                    if not telefono: errores.append("El teléfono es obligatorio.")
-                    if cedula and not cedula.isdigit(): errores.append("La cédula debe contener solo números.")
-                    if telefono and not telefono.isdigit(): errores.append("El teléfono debe contener solo números.")
-                    if telefono and len(telefono) < 7: errores.append("El teléfono debe tener al menos 7 dígitos.")
-                    if placa and len(placa) < 5: errores.append("La placa debe tener al menos 5 caracteres.")
+                    if not placa:
+                        errores.append("La placa es obligatoria.")
+                    if not nombre:
+                        errores.append("El nombre es obligatorio.")
+                    if not cedula:
+                        errores.append("La cédula es obligatoria.")
+                    if not telefono:
+                        errores.append("El teléfono es obligatorio.")
+                    if cedula and not cedula.isdigit():
+                        errores.append("La cédula debe contener solo números.")
+                    if telefono and not telefono.isdigit():
+                        errores.append("El teléfono debe contener solo números.")
+                    if telefono and len(telefono) < 7:
+                        errores.append("El teléfono debe tener al menos 7 dígitos.")
+                    if placa and len(placa) < 5:
+                        errores.append("La placa debe tener al menos 5 caracteres.")
 
                     if errores:
                         st.error("Corrige los siguientes errores:\n\n" + "\n".join(f"• {e}" for e in errores))
                     else:
-                        actuales = cargar_datos()
+                        actuales = cargar_datos(limit=200)
                         placa_clean = placa.replace(" ", "").upper()
                         activo = next((t for t in actuales if t.get("placa", "").replace(" ", "").upper() == placa_clean and "FINALIZADO" not in (t.get("estado") or "").upper()), None)
                         
                         if activo:
                             st.warning(f"La placa {placa} ya tiene un turno activo: {activo['id_turno']} del {fecha_legible(activo['fecha_hora'])}")
                             st.session_state.mi_turno_id = activo["uid"]
-                            try: st.query_params["t"] = activo["uid"]
-                            except Exception: pass
+                            try:
+                                st.query_params["t"] = activo["uid"]
+                            except Exception:
+                                pass
                             st.rerun()
                         else:
                             inicio_periodo = obtener_inicio_periodo()
@@ -604,41 +774,56 @@ if modo_qp == "conductor":
                             ids_existentes = []
                             for t in turnos_periodo:
                                 match = re.search(r'(\d+)', t.get("id_turno", ""))
-                                if match: ids_existentes.append(int(match.group(1)))
+                                if match:
+                                    ids_existentes.append(int(match.group(1)))
                                     
                             nuevo_num = max(ids_existentes) + 1 if ids_existentes else 1
                             turno_str = f"T-{nuevo_num:03d}-{letra_periodo}"
 
                             nuevo = {
-                                "uid": str(uuid.uuid4()), "id_turno": turno_str, "placa": placa_clean, "nombre": nombre,
-                                "cedula": cedula, "telefono": telefono, "bodega": bodega if bodega != "Seleccione una bodega..." else "",
-                                "tipo_movimiento": "Ingresar", "estado": "En Espera", "fecha_hora": ahora_str(),
+                                "uid": str(uuid.uuid4()),
+                                "id_turno": turno_str,
+                                "placa": placa_clean,
+                                "nombre": nombre,
+                                "cedula": cedula,
+                                "telefono": telefono,
+                                "bodega": bodega if bodega != "Seleccione una bodega..." else "",
+                                "tipo_movimiento": "Ingresar",
+                                "estado": "En Espera",
+                                "fecha_hora": ahora_str(),
                                 "mensaje_admin": "",
                                 "mostrar_en_pantalla": False,
-                                "fecha_autorizacion": None, "fecha_ingreso_zf": None, "fecha_salida_zf": None,
+                                "fecha_autorizacion": None,
+                                "fecha_ingreso_zf": None,
+                                "fecha_salida_zf": None,
                                 "observaciones_conductor": observaciones_conductor,
                             }
                             actuales.append(nuevo)
                             guardar_datos(actuales)
                             
                             st.session_state.mi_turno_id = nuevo["uid"]
-                            try: st.query_params["t"] = nuevo["uid"]
-                            except Exception: pass
+                            try:
+                                st.query_params["t"] = nuevo["uid"]
+                            except Exception:
+                                pass
                             st.rerun()
 
         st.markdown("---")
         with st.expander("Visualizar estado de mi placa"):
             p_buscar = st.text_input("Ingresa tu placa", key="rec_placa").upper().strip()
             if st.button("Buscar", key="btn_rec"):
-                if not p_buscar: st.error("Ingresa una placa.")
+                if not p_buscar:
+                    st.error("Ingresa una placa.")
                 else:
-                    tb = cargar_datos()
+                    tb = cargar_datos(limit=150)
                     p_buscar_clean = p_buscar.replace(" ", "").upper()
                     encontrado = next((t for t in reversed(tb) if t.get("placa", "").replace(" ", "").upper() == p_buscar_clean and "FINALIZADO" not in (t.get("estado") or "").upper()), None)
                     if encontrado:
                         st.session_state.mi_turno_id = encontrado["uid"]
-                        try: st.query_params["t"] = encontrado["uid"]
-                        except Exception: pass
+                        try:
+                            st.query_params["t"] = encontrado["uid"]
+                        except Exception:
+                            pass
                         st.rerun()
                     else:
                         st.error("No se encontró turno activo para esa placa.")
@@ -660,10 +845,13 @@ if modo_qp == "vigilante":
                 if st.form_submit_button("Iniciar Sesión", use_container_width=True):
                     if u == CONFIG.get("usuario_vigilante") and p == CONFIG.get("contrasena_vigilante"):
                         st.session_state.auth_vigilante = True
-                        try: st.query_params["vig_ts"] = str(time.time())
-                        except Exception: pass
+                        try:
+                            st.query_params["vig_ts"] = str(time.time())
+                        except Exception:
+                            pass
                         st.rerun()
-                    else: st.error("Credenciales incorrectas.")
+                    else:
+                        st.error("Credenciales incorrectas.")
         st.stop()
 
     col_h1, col_h2 = st.columns([4, 1])
@@ -674,8 +862,10 @@ if modo_qp == "vigilante":
         if st.button("Cerrar Sesión", use_container_width=True, key="logout_vig"):
             st.session_state.auth_vigilante = False
             try:
-                if "vig_ts" in st.query_params: del st.query_params["vig_ts"]
-            except Exception: pass
+                if "vig_ts" in st.query_params:
+                    del st.query_params["vig_ts"]
+            except Exception:
+                pass
             st.rerun()
 
     st.markdown("---")
@@ -683,9 +873,9 @@ if modo_qp == "vigilante":
     tab_control, tab_historial_vig = st.tabs(["Control de Acceso", "Historial"])
 
     with tab_control:
-        @st.fragment(run_every=10) # Cambiado a 10 para ahorrar RAM
+        @st.fragment(run_every=18)  # Aumentado de 10 → 18 s
         def panel_vigilante():
-            turnos = cargar_datos()
+            turnos = cargar_datos(limit=150)
             
             busqueda_vig = st.text_input("Buscar turno asignado o Placa", key="search_vig").upper().strip()
 
@@ -725,7 +915,8 @@ if modo_qp == "vigilante":
                         with st.expander(f"{t['placa']} · {t['id_turno']}", expanded=False):
                             st.markdown(f"**Conductor:** {t.get('nombre','')} — C.C. {t.get('cedula','')}")
                             st.markdown(f"**Teléfono:** {t.get('telefono','—')}")
-                            if t.get("bodega"): st.markdown(f"**Bodega:** {t['bodega']}")
+                            if t.get("bodega"):
+                                st.markdown(f"**Bodega:** {t['bodega']}")
                             st.caption(f"Registrado: {fecha_legible(t.get('fecha_hora',''))}")
                             if t.get("observaciones_conductor"):
                                 st.info(f"**Observación del Conductor:** {t['observaciones_conductor']}")
@@ -733,7 +924,7 @@ if modo_qp == "vigilante":
                             st.markdown("<br>", unsafe_allow_html=True)
                             if st.button("Ingreso Autorizado", key=f"btn_in_{t['uid']}", use_container_width=True):
                                 hora_conf = ahora_str()
-                                todos = cargar_datos()
+                                todos = cargar_datos(limit=200)
                                 for x in todos:
                                     if x["uid"] == t["uid"]:
                                         x["fecha_ingreso_zf"] = hora_conf
@@ -755,7 +946,8 @@ if modo_qp == "vigilante":
                         with st.expander(f"{t['placa']} · {t['id_turno']}", expanded=False):
                             st.markdown(f"**Conductor:** {t.get('nombre','')} — C.C. {t.get('cedula','')}")
                             st.markdown(f"**Teléfono:** {t.get('telefono','—')}")
-                            if t.get("bodega"): st.markdown(f"**Bodega:** {t['bodega']}")
+                            if t.get("bodega"):
+                                st.markdown(f"**Bodega:** {t['bodega']}")
                             if t.get("fecha_ingreso_zf"):
                                 st.caption(f"Ingresó: {fecha_legible(t['fecha_ingreso_zf'])}")
                             if t.get("observaciones_conductor"):
@@ -764,7 +956,7 @@ if modo_qp == "vigilante":
                             st.markdown("<br>", unsafe_allow_html=True)
                             if st.button("Salida Autorizada", key=f"btn_out_{t['uid']}", use_container_width=True):
                                 hora_conf = ahora_str()
-                                todos = cargar_datos()
+                                todos = cargar_datos(limit=200)
                                 for x in todos:
                                     if x["uid"] == t["uid"]:
                                         x["fecha_salida_zf"] = hora_conf
@@ -781,7 +973,7 @@ if modo_qp == "vigilante":
 
     with tab_historial_vig:
         st.markdown("#### Historial General de Turnos")
-        turnos_h = cargar_datos()
+        turnos_h = cargar_datos(limit=180)
         if not turnos_h:
             st.info("No hay turnos registrados.")
         else:
@@ -806,9 +998,9 @@ if modo_qp == "vigilante":
 
             cols = [
                 "id_turno", "placa", "nombre", "cedula", "telefono", "fecha_hora",
-                "bodega", "tipo_movimiento", "estado", 
+                "bodega", "tipo_movimiento", "estado",
                 "fecha_autorizacion", "fecha_ingreso_zf", "fecha_salida_zf",
-                "observaciones_conductor", "observaciones_vigilante"
+                "observaciones_conductor"
             ]
             cols_disp = [c for c in cols if c in df.columns]
 
@@ -818,10 +1010,9 @@ if modo_qp == "vigilante":
                 "tipo_movimiento": "Movimiento", "estado": "Estado",
                 "fecha_autorizacion": "Autorizado Operador", "fecha_ingreso_zf": "Ingreso Vigilante",
                 "fecha_salida_zf": "Salida Vigilante", "observaciones_conductor": "Obs. Conductor",
-                "observaciones_vigilante": "Obs. Vigilante",
             })
 
-            st.dataframe(df_v, use_container_width=True, hide_index=True, height=450)
+            st.dataframe(df_v, use_container_width=True, hide_index=True, height=420)
 
             excel_data = generar_excel(df_v)
             st.download_button(
@@ -831,8 +1022,7 @@ if modo_qp == "vigilante":
                 use_container_width=True,
             )
             
-            if 'df' in locals(): del df
-            if 'df_v' in locals(): del df_v
+            del df, df_v
             gc.collect()
 
     st.stop()
@@ -853,10 +1043,13 @@ if modo_qp == "operador":
                 if st.form_submit_button("Iniciar Sesión", use_container_width=True):
                     if u == CONFIG.get("usuario_admin") and p == CONFIG.get("contrasena_admin"):
                         st.session_state.auth_operador = True
-                        try: st.query_params["op_ts"] = str(time.time())
-                        except Exception: pass
+                        try:
+                            st.query_params["op_ts"] = str(time.time())
+                        except Exception:
+                            pass
                         st.rerun()
-                    else: st.error("Credenciales incorrectas.")
+                    else:
+                        st.error("Credenciales incorrectas.")
         st.stop()
 
     col_h1, col_h2 = st.columns([4, 1])
@@ -867,8 +1060,10 @@ if modo_qp == "operador":
         if st.button("Cerrar Sesión", use_container_width=True, key="logout_op"):
             st.session_state.auth_operador = False
             try:
-                if "op_ts" in st.query_params: del st.query_params["op_ts"]
-            except Exception: pass
+                if "op_ts" in st.query_params:
+                    del st.query_params["op_ts"]
+            except Exception:
+                pass
             st.rerun()
 
     st.markdown("---")
@@ -879,7 +1074,7 @@ if modo_qp == "operador":
 
     # --- GESTIÓN ---
     with tab_gestion:
-        turnos_g = cargar_datos()
+        turnos_g = cargar_datos(limit=200)
         if not turnos_g:
             st.info("No hay turnos registrados.")
         else:
@@ -890,11 +1085,16 @@ if modo_qp == "operador":
             filtro = st.selectbox("Filtrar por estado:", ["Todos", "En Espera", "Autorizados", "En Zona Franca", "Finalizados"], key="filtro_op")
 
             def filtrar(lst):
-                if filtro == "Todos": return lst
-                if filtro == "En Espera": return [t for t in lst if "ESPERA" in (t.get("estado") or "").upper()]
-                if filtro == "Autorizados": return [t for t in lst if "AUTORIZADO" in (t.get("estado") or "").upper()]
-                if filtro == "En Zona Franca": return [t for t in lst if "ZONA FRANCA" in (t.get("estado") or "").upper()]
-                if filtro == "Finalizados": return [t for t in lst if "FINALIZADO" in (t.get("estado") or "").upper()]
+                if filtro == "Todos":
+                    return lst
+                if filtro == "En Espera":
+                    return [t for t in lst if "ESPERA" in (t.get("estado") or "").upper()]
+                if filtro == "Autorizados":
+                    return [t for t in lst if "AUTORIZADO" in (t.get("estado") or "").upper()]
+                if filtro == "En Zona Franca":
+                    return [t for t in lst if "ZONA FRANCA" in (t.get("estado") or "").upper()]
+                if filtro == "Finalizados":
+                    return [t for t in lst if "FINALIZADO" in (t.get("estado") or "").upper()]
                 return lst
 
             lista = filtrar(turnos_g)
@@ -933,9 +1133,9 @@ if modo_qp == "operador":
                         
                         estado_actual = turno_sel.get("estado", "En Espera")
                         if "ZONA FRANCA" in estado_actual:
-                            idx_estado = 1 
+                            idx_estado = 1
                         elif "FINALIZADO" in estado_actual:
-                            idx_estado = 2 
+                            idx_estado = 2
                         else:
                             idx_estado = estados_posibles.index(estado_actual) if estado_actual in estados_posibles else 0
                         
@@ -957,12 +1157,23 @@ if modo_qp == "operador":
                                         time.sleep(1)
                                         st.rerun()
                             else:
-                                todos_frescos = cargar_datos()
+                                todos_frescos = cargar_datos(limit=200)
                                 nueva_placa_clean = nueva_placa.replace(" ", "").upper()
-                                placa_duplicada = any(t.get("placa", "").replace(" ", "").upper() == nueva_placa_clean and t.get("uid") != id_sel and "FINALIZADO" not in (t.get("estado") or "").upper() for t in todos_frescos)
+                                placa_duplicada = any(
+                                    t.get("placa", "").replace(" ", "").upper() == nueva_placa_clean
+                                    and t.get("uid") != id_sel
+                                    and "FINALIZADO" not in (t.get("estado") or "").upper()
+                                    for t in todos_frescos
+                                )
                                 
                                 inicio_periodo = obtener_inicio_periodo(parse_fecha(turno_sel.get("fecha_hora", "")))
-                                tiquet_duplicado = any(t.get("id_turno") == nuevo_tiquet and t.get("uid") != id_sel and "FINALIZADO" not in (t.get("estado") or "").upper() and obtener_inicio_periodo(parse_fecha(t.get("fecha_hora", ""))) == inicio_periodo for t in todos_frescos)
+                                tiquet_duplicado = any(
+                                    t.get("id_turno") == nuevo_tiquet
+                                    and t.get("uid") != id_sel
+                                    and "FINALIZADO" not in (t.get("estado") or "").upper()
+                                    and obtener_inicio_periodo(parse_fecha(t.get("fecha_hora", ""))) == inicio_periodo
+                                    for t in todos_frescos
+                                )
 
                                 if placa_duplicada:
                                     st.error(f"La placa {nueva_placa} ya está registrada en otro turno activo.")
@@ -979,8 +1190,7 @@ if modo_qp == "operador":
                                             t["id_turno"] = nuevo_tiquet
                                             t["placa"] = nueva_placa_clean
                                             t["tipo_movimiento"] = nuevo_tipo
-                                            t["estado"] = nuevo_estado # El Operador solo autoriza, no cambia a Zona Franca ni Finalizado directamente
-                                            
+                                            t["estado"] = nuevo_estado
                                             break
                                     guardar_datos(todos_frescos)
                                     st.success("Cambios guardados exitosamente.")
@@ -1046,8 +1256,8 @@ if modo_qp == "operador":
         ram_mb = mem_info.rss / 1024 / 1024
         st.write(f"**Memoria RAM en uso:** {ram_mb:.2f} MB / 1000 MB aprox.")
         st.progress(min(ram_mb / 1000.0, 1.0))
-        if ram_mb > 800:
-            st.warning("⚠️ La memoria está por encima de 800 MB. Se recomienda descargar el historial y limpiarlo para evitar reinicios.")
+        if ram_mb > 750:
+            st.warning("⚠️ La memoria está por encima de 750 MB. Se recomienda descargar el historial y limpiarlo para evitar reinicios.")
         else:
             st.success("✅ Memoria estable.")
             
@@ -1061,13 +1271,30 @@ if modo_qp == "operador":
             p_admin = st.text_input("Contraseña Admin", value=CONFIG.get("contrasena_admin", ""), type="password")
             st.markdown("---")
             st.markdown("**Bodegas disponibles** (una por línea)")
-            bodegas_txt = st.text_area("Lista de bodegas", value="\n".join(CONFIG.get("bodegas", [])), height=250)
+            bodegas_txt = st.text_area("Lista de bodegas", value="\n".join(CONFIG.get("bodegas", [])), height=220)
+            
+            st.markdown("---")
+            st.markdown("**📍 Control de Geolocalización (Portal Conductor)**")
+            geo_activo_in = st.checkbox("Activar control de ubicación", value=CONFIG.get("geo_activo", True))
+            col_g1, col_g2, col_g3 = st.columns(3)
+            with col_g1:
+                geo_lat_in = st.number_input("Latitud Zona Franca", value=float(CONFIG.get("geo_lat", 7.9220)), format="%.6f")
+            with col_g2:
+                geo_lon_in = st.number_input("Longitud Zona Franca", value=float(CONFIG.get("geo_lon", -72.4964)), format="%.6f")
+            with col_g3:
+                geo_radio_in = st.number_input("Radio permitido (metros)", value=int(CONFIG.get("geo_radio_metros", 700)), min_value=100, max_value=50000, step=100, help="Usa un valor alto (ej. 15000) solo para pruebas desde fuera de la Zona Franca")
+            
             if st.form_submit_button("Guardar Configuración", use_container_width=True):
                 cfg = {
                     "config_version": DEFAULT_CONFIG["config_version"],
-                    "usuario_admin": u_admin, "contrasena_admin": p_admin, 
+                    "usuario_admin": u_admin,
+                    "contrasena_admin": p_admin,
                     "url_base": url_base_in.strip(),
                     "bodegas": [l.strip() for l in bodegas_txt.split("\n") if l.strip()],
+                    "geo_activo": geo_activo_in,
+                    "geo_lat": geo_lat_in,
+                    "geo_lon": geo_lon_in,
+                    "geo_radio_metros": geo_radio_in,
                 }
                 guardar_config(cfg)
                 st.success("Configuración guardada exitosamente.")
@@ -1075,7 +1302,7 @@ if modo_qp == "operador":
 
         st.markdown("---")
         st.markdown("#### Limpieza de Jornada")
-        turnos_actuales = cargar_todo_para_excel() # <--- Usa la función completa aquí
+        turnos_actuales = cargar_todo_para_excel()
         total_registros = len(turnos_actuales)
         c_met1, c_met2 = st.columns(2)
         c_met1.metric("Total registros en historial", total_registros)
@@ -1103,15 +1330,21 @@ if modo_qp == "operador":
                 df_clean = df_clean.drop(columns=["mensaje_admin"])
                 
             csv_clean = generar_excel(df_clean)
-            st.download_button("Descargar respaldo del historial completo (Excel)", data=csv_clean, file_name=f"respaldo_turnos_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+            st.download_button(
+                "Descargar respaldo del historial completo (Excel)",
+                data=csv_clean,
+                file_name=f"respaldo_turnos_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
             
-            if 'df_clean' in locals(): del df_clean
+            del df_clean
             gc.collect()
 
     # --- HISTORIAL ---
     with tab_historial:
         st.markdown("#### Historial General de Turnos")
-        turnos_h = cargar_datos()
+        turnos_h = cargar_datos(limit=200)
         if not turnos_h:
             st.info("No hay turnos registrados.")
         else:
@@ -1138,18 +1371,23 @@ if modo_qp == "operador":
             df_v = df[cols_disp].rename(columns={
                 "id_turno": "Turno", "placa": "Placa", "nombre": "Conductor", "cedula": "Cédula",
                 "telefono": "Teléfono", "fecha_hora": "Fecha Registro", "bodega": "Bodega",
-                "tipo_movimiento": "Movimiento", "estado": "Estado", 
+                "tipo_movimiento": "Movimiento", "estado": "Estado",
                 "fecha_autorizacion": "Autorizado Operador", "fecha_ingreso_zf": "Ingreso Físico",
                 "fecha_salida_zf": "Salida Física", "observaciones_conductor": "Obs. Conductor",
             })
-            st.dataframe(df_v, use_container_width=True, hide_index=True, height=450)
+            st.dataframe(df_v, use_container_width=True, hide_index=True, height=420)
             
             if st.button("Preparar y Descargar Excel"):
                 excel_data = generar_excel(df_v)
-                st.download_button("Haga clic aquí para descargar el archivo", data=excel_data, file_name=f"turnos_zfc_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                st.download_button(
+                    "Haga clic aquí para descargar el archivo",
+                    data=excel_data,
+                    file_name=f"turnos_zfc_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
             
-            if 'df' in locals(): del df
-            if 'df_v' in locals(): del df_v
+            del df, df_v
             gc.collect()
 
     st.stop()
