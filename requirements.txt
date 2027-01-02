@@ -4,3 +4,4 @@ qrcode[pil]
 openpyxl
 psycopg2-binary
 psutil
+streamlit-js-eval
